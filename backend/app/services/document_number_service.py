@@ -165,10 +165,18 @@ class DocumentNumberService:
             current_max = max(seq.last_number if seq else 0, last_sale_num)
             next_num = current_max + 1
             formatted = DocumentNumberService._format_sale_number(prefix, next_num, digits_len)
+            formatted_last = (
+                DocumentNumberService._format_sale_number(prefix, current_max, digits_len)
+                if current_max > 0
+                else None
+            )
 
             return {
+                "company_id": company_id,
+                "company_code": company_prefix,
                 "prefix": prefix,
                 "last_number": current_max,
+                "formatted_last_number": formatted_last,
                 "next_number": next_num,
                 "formatted_next_number": formatted
             }

@@ -1344,6 +1344,7 @@ def get_invoice_by_number(invoice_number: str, company_id: int = Depends(get_cur
 @router.get("/next-invoice-number")
 def get_next_invoice_number(
     prefix: str = "GST",
+    target_company_id: Optional[int] = None,
     company_id: int = Depends(get_current_company_id),
     db: Session = Depends(get_db)
 ):
@@ -1351,11 +1352,22 @@ def get_next_invoice_number(
     from app.services.invoice_number_service import _get_fiscal_year_string
     from app.models.schema import DocumentTypeEnum
     from datetime import datetime
+    import os
+
+    effective_company_id = company_id
+    if target_company_id is not None and target_company_id != company_id:
+        cross_enabled = os.getenv("CROSS_COMPANY_TRANSFERS", "true").lower() == "true"
+        if not cross_enabled:
+            raise HTTPException(status_code=403, detail="Cross-company sequence lookup is disabled")
+        target_company = db.query(Company).filter(Company.id == target_company_id).first()
+        if not target_company:
+            raise HTTPException(status_code=404, detail="Target company not found")
+        effective_company_id = target_company_id
 
     fy = _get_fiscal_year_string(datetime.today().date())
     result = DocumentNumberService.get_next_number_preview(
         db=db,
-        company_id=company_id,
+        company_id=effective_company_id,
         document_type=DocumentTypeEnum.SALE,
         fiscal_year=fy,
         prefix_override=prefix
