@@ -195,9 +195,13 @@ def export_returns_report(
             content, filename, media_type, row_count = SeriesReportService.generate_amazon_returns_report(
                 db=db, company_id=company_id, date_from=parsed_date_from, date_to=parsed_date_to, file_format=format
             )
-        else:
+        elif return_source == "pos":
             content, filename, media_type, row_count = SeriesReportService.generate_sales_returns_report(
-                db=db, company_id=company_id, date_from=parsed_date_from, date_to=parsed_date_to, file_format=format
+                db=db, company_id=company_id, date_from=parsed_date_from, date_to=parsed_date_to, returns_filter="pos", file_format=format
+            )
+        else:
+            content, filename, media_type, row_count = SeriesReportService.generate_accountant_sales_returns_report(
+                db=db, company_id=company_id, date_from=parsed_date_from, date_to=parsed_date_to, returns_filter="all", file_format=format
             )
         return Response(
             content=content,

@@ -223,7 +223,7 @@ class DocumentNumberService:
                 DocumentSequence.document_type == document_type,
                 DocumentSequence.prefix == prefix
             ).order_by(DocumentSequence.id.desc()).first()
-            floor_min = 18 if prefix == "SR" else (260 if prefix == "GGSR" else 0)
+            floor_min = 19 if prefix == "SR" else (260 if prefix == "GGSR" else 0)
             if seq is not None and seq.last_number is not None:
                 base_num = seq.last_number
             else:
@@ -565,7 +565,7 @@ class DocumentNumberService:
             from app.models.schema import SalesReturn
             prefix = (prefix_override or "SR").strip().upper()
             last_return_num, digits_len = DocumentNumberService.get_last_return_number(db, company_id, prefix)
-            floor_min = 18 if prefix == "SR" else (260 if prefix == "GGSR" else 0)
+            floor_min = 19 if prefix == "SR" else (260 if prefix == "GGSR" else 0)
 
             seq_rows = db.query(DocumentSequence).filter(
                 DocumentSequence.company_id == company_id,

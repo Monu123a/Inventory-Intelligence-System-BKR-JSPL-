@@ -70,8 +70,8 @@ const REPORT_CATEGORIES = [
     id: 'sales_returns', 
     label: 'POS Sales Returns', 
     icon: FiRotateCcw,
-    title: 'Offline POS Returns & Credit Notes (Accountant 47-Column Format)',
-    desc: 'Retail counter sales returns, customer credit notes, and tax reversals formatted for your accountant.'
+    title: 'Offline POS & Website Returns (Accountant 35-Column Format)',
+    desc: 'Retail counter and Halte.in website sales returns (SR series), credit notes, and tax reversals formatted for your accountant (excludes Amazon GGSR returns).'
   }
 ];
 
