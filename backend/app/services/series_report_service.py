@@ -762,13 +762,61 @@ class SeriesReportService:
             return excel_bytes, filename, media_type, len(data_rows)
 
     @staticmethod
+    def _parse_warehouse_filter(
+        db: Session,
+        company_id: Optional[int],
+        warehouse_ids: Optional[Union[str, List[int]]] = None,
+    ) -> Tuple[bool, List[int], set]:
+        """Parse warehouse_ids into (is_subset_filter, selected_ids, selected_codes)."""
+        parsed_ids: List[int] = []
+        if isinstance(warehouse_ids, str):
+            parsed_ids = [int(x.strip()) for x in warehouse_ids.split(",") if x.strip().isdigit()]
+        elif isinstance(warehouse_ids, (list, tuple, set)):
+            parsed_ids = [int(x) for x in warehouse_ids if str(x).strip().isdigit()]
+        if not parsed_ids:
+            return False, [], set()
+
+        wh_q = db.query(Warehouse.id, Warehouse.code).filter(Warehouse.status == "ACTIVE")
+        if company_id:
+            wh_q = wh_q.filter(Warehouse.company_id == company_id)
+        company_whs = wh_q.all()
+        active_map = {wid: (code or "").strip().upper() for wid, code in company_whs}
+        parsed_set = {wid for wid in parsed_ids if wid in active_map}
+        if not parsed_set or len(parsed_set) >= len(active_map):
+            return False, list(active_map.keys()), set(active_map.values())
+        return True, sorted(parsed_set), {active_map[wid] for wid in parsed_set if active_map[wid]}
+
+    @staticmethod
+    def _alloc_wh_clause(wh_id_list: List[int], wh_codes_set: set):
+        """Build SQLAlchemy OR filter matching AmazonLiveAllocation warehouse_id or invoice prefix."""
+        clauses = []
+        if wh_id_list:
+            clauses.append(AmazonLiveAllocation.warehouse_id.in_(wh_id_list))
+        for code in sorted(wh_codes_set):
+            if code:
+                clauses.append(AmazonLiveAllocation.invoice_number.ilike(f"{code}-%"))
+        return or_(*clauses) if clauses else (AmazonLiveAllocation.warehouse_id == -1)
+
+    @staticmethod
+    def _matches_wh_alloc(wh_id: Optional[int], inv_no: Optional[str], wh_id_set: set, wh_codes_set: set) -> bool:
+        """Check whether an allocation or invoice prefix belongs to the selected warehouses."""
+        if wh_id in wh_id_set:
+            return True
+        if inv_no and "-" in inv_no:
+            pref = inv_no.split("-", 1)[0].strip().upper()
+            if pref in wh_codes_set:
+                return True
+        return False
+
+    @staticmethod
     def generate_series_sales_report(
         db: Session,
         company_id: Optional[int] = None,
         series: str = "GST",
         date_from: Optional[Union[date, str]] = None,
         date_to: Optional[Union[date, str]] = None,
-        file_format: str = "csv"
+        file_format: str = "csv",
+        warehouse_ids: Optional[Union[str, List[int]]] = None,
     ) -> Tuple[Union[str, bytes], str, str, int]:
         """
         Generates the Accountant Series-Wise Sales Report in the exact 47-column format.
@@ -912,6 +960,24 @@ class SeriesReportService:
         )
         sales = sales_query.order_by(Sale.sale_date.asc(), Sale.id.asc()).all()
 
+        is_wh_subset, sel_wh_ids, sel_wh_codes = SeriesReportService._parse_warehouse_filter(
+            db, company_id, warehouse_ids
+        )
+        if is_wh_subset:
+            ref_rows = db.query(InventoryMovement.reference_id).filter(
+                InventoryMovement.warehouse_id.in_(sel_wh_ids),
+                InventoryMovement.reference_id.isnot(None),
+            )
+            if company_id:
+                ref_rows = ref_rows.filter(InventoryMovement.company_id == company_id)
+            allowed_refs = {str(r[0]).strip().upper() for r in ref_rows.distinct().all() if r[0]}
+            sales = [
+                s for s in sales
+                if ((s.invoice_number or "").strip().upper() in allowed_refs)
+                or ((s.bill_number or "").strip().upper() in allowed_refs)
+                or ((s.invoice_number or "").split("-", 1)[0].strip().upper() in sel_wh_codes)
+            ]
+
         # Check if series matches an active warehouse code (e.g. VSHB, IN, KWZ2, BLR4, BOM5, etc.)
         matched_warehouse_query = db.query(Warehouse).filter(
             func.upper(Warehouse.code) == series_clean,
@@ -928,7 +994,8 @@ class SeriesReportService:
             matched_wh = matched_warehouse_query.first()
 
         is_in_series = series_clean in ("IN", "VSHB") or (bool(matched_wh) and (matched_wh.code or "").strip().upper() in ("IN", "VSHB"))
-        is_amazon_target = series_clean in ("AMAZON", "AFN", "MFN", "IN") or bool(matched_wh)
+        has_selected_fc = is_wh_subset and any(c not in ("VSHB", "CHD-24/9", "CHD - 150", "CHD - 185", "BKR_CENTRAL") for c in sel_wh_codes)
+        is_amazon_target = series_clean in ("AMAZON", "AFN", "MFN", "IN") or bool(matched_wh) or has_selected_fc
         amazon_allocations = []
         if is_amazon_target:
             alloc_date_col = get_allocation_date_expr(db, is_in_series)
@@ -960,6 +1027,8 @@ class SeriesReportService:
             )
             if company_id:
                 alloc_query = alloc_query.filter(AmazonLiveAllocation.company_id == company_id)
+            if is_wh_subset:
+                alloc_query = alloc_query.filter(SeriesReportService._alloc_wh_clause(sel_wh_ids, sel_wh_codes))
             if series_clean in ("AMAZON", "ALL"):
                 pass  # All Amazon allocations (both AFN and MFN)
             elif series_clean == "AFN":
@@ -983,7 +1052,7 @@ class SeriesReportService:
                     )
                 else:
                     alloc_query = alloc_query.filter(AmazonLiveAllocation.warehouse_id == matched_wh.id)
-            else:
+            elif not is_wh_subset:
                 # Strict isolation: if series code is given but warehouse not found by ID, filter by invoice_number prefix
                 alloc_query = alloc_query.filter(
                     or_(
@@ -1787,18 +1856,24 @@ class SeriesReportService:
         vendor_id: Optional[int] = None,
         date_from: Optional[Union[date, str]] = None,
         date_to: Optional[Union[date, str]] = None,
-        file_format: str = "csv"
+        file_format: str = "csv",
+        warehouse_ids: Optional[Union[str, List[int]]] = None,
     ) -> Tuple[Union[str, bytes], str, str, int]:
         """
         Generates the Official 15-Column HSN WISE PURCHASE REPORT matching media_1793182489464_8bbd9f4d.xlsx.
         """
         date_from = parse_date_param(date_from)
         date_to = parse_date_param(date_to)
+        is_wh_subset, sel_wh_ids, _ = SeriesReportService._parse_warehouse_filter(
+            db, company_id, warehouse_ids
+        )
         query = db.query(Purchase)
         if company_id:
             query = query.filter(Purchase.company_id == company_id)
         if vendor_id:
             query = query.filter(Purchase.vendor_id == vendor_id)
+        if is_wh_subset:
+            query = query.filter(Purchase.warehouse_id.in_(sel_wh_ids))
         if date_from:
             query = query.filter(func.coalesce(Purchase.date, Purchase.created_at) >= datetime.combine(date_from, datetime.min.time()))
         if date_to:
@@ -3533,7 +3608,8 @@ class SeriesReportService:
         date_from: Optional[Union[date, str]] = None,
         date_to: Optional[Union[date, str]] = None,
         returns_filter: str = "all",
-        file_format: str = "excel"
+        file_format: str = "excel",
+        warehouse_ids: Optional[Union[str, List[int]]] = None,
     ) -> Tuple[Union[str, bytes], str, str, int]:
         """
         Generates the unified 35-column Sales Return Register for Accountant matching SALE RETURN FORMAT.xlsx.
@@ -3611,6 +3687,19 @@ class SeriesReportService:
 
         include_pos = returns_filter in ("all", "pos", "billing", "sr", "offline", "website")
         include_amazon = returns_filter in ("all", "amazon", "ggsr")
+        is_wh_subset, sel_wh_ids, sel_wh_codes = SeriesReportService._parse_warehouse_filter(
+            db, company_id, warehouse_ids
+        )
+        sel_wh_id_set = set(sel_wh_ids)
+        allowed_ret_refs = set()
+        if is_wh_subset:
+            ref_q = db.query(InventoryMovement.reference_id).filter(
+                InventoryMovement.warehouse_id.in_(sel_wh_ids),
+                InventoryMovement.reference_id.isnot(None),
+            )
+            if company_id:
+                ref_q = ref_q.filter(InventoryMovement.company_id == company_id)
+            allowed_ret_refs = {str(r[0]).strip().upper() for r in ref_q.distinct().all() if r[0]}
 
         # 1. POS & WEBSITE (HALTE) SALES RETURNS (Confirmed only, SR series: SR-20+)
         if include_pos:
@@ -3636,6 +3725,15 @@ class SeriesReportService:
                 selectinload(SalesReturn.sale)
             )
             pos_returns = pos_q.order_by(func.coalesce(SalesReturn.return_date, SalesReturn.created_at).asc(), SalesReturn.id.asc()).all()
+            if is_wh_subset:
+                pos_returns = [
+                    r for r in pos_returns
+                    if ((r.return_number or "").strip().upper() in allowed_ret_refs)
+                    or (r.sale and (
+                        ((r.sale.invoice_number or "").strip().upper() in allowed_ret_refs)
+                        or ((r.sale.bill_number or "").strip().upper() in allowed_ret_refs)
+                    ))
+                ]
 
             for ret in pos_returns:
                 items = ret.items or []
@@ -3881,6 +3979,8 @@ class SeriesReportService:
 
                 if not _is_ggsr_eligible(inv_clean, alloc.warehouse_id, alloc.amazon_network_at_allocation, canonical_dt):
                     continue
+                if is_wh_subset and not SeriesReportService._matches_wh_alloc(alloc.warehouse_id, inv_clean, sel_wh_id_set, sel_wh_codes):
+                    continue
 
                 returned_qty_by_key[(o_key, s_key)] = returned_qty_by_key.get((o_key, s_key), 0) + abs(int(alloc.allocated_qty or alloc.reconciled_qty or 1))
 
@@ -3976,6 +4076,10 @@ class SeriesReportService:
                     sa.warehouse_id if sa else None,
                     sa.amazon_network_at_allocation if sa else None,
                     chosen_dt,
+                ):
+                    continue
+                if is_wh_subset and not SeriesReportService._matches_wh_alloc(
+                    sa.warehouse_id if sa else None, orig_inv, sel_wh_id_set, sel_wh_codes
                 ):
                     continue
                 if not chosen_dt:
@@ -4239,7 +4343,8 @@ class SeriesReportService:
         company_id: Optional[int] = None,
         date_from: Optional[Union[date, str]] = None,
         date_to: Optional[Union[date, str]] = None,
-        file_format: str = "excel"
+        file_format: str = "excel",
+        warehouse_ids: Optional[Union[str, List[int]]] = None,
     ) -> Tuple[Union[str, bytes], str, str, int]:
         """
         Generates Amazon Returns in the exact 35-column format matching SALE RETURN FORMAT.xlsx.
@@ -4250,7 +4355,8 @@ class SeriesReportService:
             date_from=date_from,
             date_to=date_to,
             returns_filter="amazon",
-            file_format=file_format
+            file_format=file_format,
+            warehouse_ids=warehouse_ids,
         )
 
     @staticmethod
@@ -4260,7 +4366,8 @@ class SeriesReportService:
         date_from: Optional[Union[date, str]] = None,
         date_to: Optional[Union[date, str]] = None,
         returns_filter: str = "pos",
-        file_format: str = "excel"
+        file_format: str = "excel",
+        warehouse_ids: Optional[Union[str, List[int]]] = None,
     ) -> Tuple[Union[str, bytes], str, str, int]:
         """
         Generates POS & Website Sales Returns (SR series only, excluding Amazon GGSR)
@@ -4272,7 +4379,8 @@ class SeriesReportService:
             date_from=date_from,
             date_to=date_to,
             returns_filter=returns_filter or "pos",
-            file_format=file_format
+            file_format=file_format,
+            warehouse_ids=warehouse_ids,
         )
 
     @staticmethod
@@ -4282,7 +4390,8 @@ class SeriesReportService:
         warehouse_code: Optional[str] = None,
         date_from: Optional[Union[date, str]] = None,
         date_to: Optional[Union[date, str]] = None,
-        file_format: str = "excel"
+        file_format: str = "excel",
+        warehouse_ids: Optional[Union[str, List[int]]] = None,
     ) -> Tuple[Union[str, bytes], str, str, int]:
         """
         Generates the Amazon Merchant Tax Report (MTR) in the official 86-column Logic ERP format.
@@ -4313,7 +4422,12 @@ class SeriesReportService:
             alloc_query = alloc_query.filter(AmazonLiveAllocation.company_id == company_id)
 
         matched_wh = None
-        if wh_clean and wh_clean not in ("ALL", "AMAZON"):
+        is_wh_subset, sel_wh_ids, sel_wh_codes = SeriesReportService._parse_warehouse_filter(
+            db, company_id, warehouse_ids
+        )
+        if is_wh_subset:
+            alloc_query = alloc_query.filter(SeriesReportService._alloc_wh_clause(sel_wh_ids, sel_wh_codes))
+        elif wh_clean and wh_clean not in ("ALL", "AMAZON"):
             if wh_clean == "MFN":
                 alloc_query = alloc_query.filter(AmazonLiveAllocation.amazon_network_at_allocation == AmazonNetworkType.MFN)
             elif wh_clean == "AFN":
@@ -4771,7 +4885,8 @@ class SeriesReportService:
                 vendor_id=vendor_id,
                 date_from=date_from,
                 date_to=date_to,
-                file_format=file_format
+                file_format=file_format,
+                warehouse_ids=warehouse_ids,
             )
         elif rt in ("amazon_returns", "amazon-returns", "amazon_return"):
             return SeriesReportService.generate_amazon_returns_report(
@@ -4779,7 +4894,8 @@ class SeriesReportService:
                 company_id=company_id,
                 date_from=date_from,
                 date_to=date_to,
-                file_format=file_format
+                file_format=file_format,
+                warehouse_ids=warehouse_ids,
             )
         elif rt in ("sales_returns", "sales-returns", "pos_returns", "returns"):
             return SeriesReportService.generate_sales_returns_report(
@@ -4788,7 +4904,8 @@ class SeriesReportService:
                 date_from=date_from,
                 date_to=date_to,
                 returns_filter="pos",
-                file_format=file_format
+                file_format=file_format,
+                warehouse_ids=warehouse_ids,
             )
         elif rt in ("amazon_mtr", "amazon-mtr", "mtr"):
             return SeriesReportService.generate_amazon_mtr_report(
@@ -4797,7 +4914,8 @@ class SeriesReportService:
                 warehouse_code=series,
                 date_from=date_from,
                 date_to=date_to,
-                file_format=file_format
+                file_format=file_format,
+                warehouse_ids=warehouse_ids,
             )
         elif rt in ("inventory", "stock", "closing_stock", "inventory_register"):
             return SeriesReportService.generate_inventory_register(
@@ -4816,5 +4934,6 @@ class SeriesReportService:
                 series=series,
                 date_from=date_from,
                 date_to=date_to,
-                file_format=file_format
+                file_format=file_format,
+                warehouse_ids=warehouse_ids,
             )
