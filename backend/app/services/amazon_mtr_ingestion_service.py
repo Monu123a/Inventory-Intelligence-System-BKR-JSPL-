@@ -296,8 +296,9 @@ def _parse_mtr_context(
                     raw_line_id = str(int(float(raw_line_id)))
                 except Exception:
                     pass
+            inv_num = clean_str(_get(row, "Invoice Number", "invoice-number"))
             if not raw_line_id:
-                raw_line_id = f"MTR_{order_id}_{sku_upper}"
+                raw_line_id = f"MTR_{order_id}_{sku_upper}_{inv_num or 'NOINV'}"
 
             tx_type = clean_str(_get(row, "Transaction Type", "transaction-type"))
             status = map_transaction_status(tx_type)
@@ -317,8 +318,6 @@ def _parse_mtr_context(
                 line_item_id = f"{raw_line_id}_REPL_{cnt}" if cnt > 1 else f"{raw_line_id}_REPL"
             else:
                 line_item_id = raw_line_id
-
-            inv_num = clean_str(_get(row, "Invoice Number", "invoice-number"))
             inv_date = clean_dt(_get(row, "Invoice Date", "invoice-date"))
             ship_date = clean_dt(_get(row, "Shipment Date", "shipment-date"))
             if tx_lower == "refund":
@@ -449,6 +448,7 @@ def _parse_mtr_context(
         "products_catalog": catalog_by_comp.get(target_company_id or 3, []),
         "date_from": min_dt.strftime("%Y-%m-%d") if min_dt else None,
         "date_to": max_dt.strftime("%Y-%m-%d") if max_dt else None,
+        "dominant_ym": dominant_ym,
     }
 
 
@@ -804,8 +804,16 @@ def ingest_amazon_mtr(
         )
         conn.commit()
 
-    shipment_items_cnt = [v for v in unified_records.values() if v["status"] == "SHIPPED"]
-    if len(shipment_items_cnt) >= 10 and ctx["date_from"] and ctx["date_to"]:
+    b2c_shipment_cnt = sum(
+        1 for v in unified_records.values()
+        if v["status"] == "SHIPPED" and not (v.get("cust_gstin") or "").strip()
+    )
+    dominant_ym = ctx.get("dominant_ym")
+    if b2c_shipment_cnt >= 5 and dominant_ym:
+        import calendar
+        last_day = calendar.monthrange(dominant_ym[0], dominant_ym[1])[1]
+        ym_start = f"{dominant_ym[0]:04d}-{dominant_ym[1]:02d}-01"
+        ym_end = f"{dominant_ym[0]:04d}-{dominant_ym[1]:02d}-{last_day:02d}"
         comp_list = list({v["company_id"] for v in unified_records.values()})
         cur.execute(
             """
@@ -821,7 +829,7 @@ def ingest_amazon_mtr(
               AND COALESCE(shipment_date, invoice_date, order_date) >= %s::timestamp
               AND COALESCE(shipment_date, invoice_date, order_date) <= (%s::date + INTERVAL '1 day' - INTERVAL '1 second');
             """,
-            (comp_list, ctx["date_from"], ctx["date_to"]),
+            (comp_list, ym_start, ym_end),
         )
         conn.commit()
 
