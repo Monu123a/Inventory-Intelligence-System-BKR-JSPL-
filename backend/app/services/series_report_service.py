@@ -762,6 +762,55 @@ class SeriesReportService:
             return excel_bytes, filename, media_type, len(data_rows)
 
     @staticmethod
+    def _get_mtr_reconciled_months(db: Session, company_id: Optional[int] = None) -> set:
+        """
+        Return {(year, month)} tuples where official Amazon MTR data has been ingested
+        (identified by closed, MTR-invoiced SHIPPED allocations with positive net_amount).
+        """
+        alloc_date_col = get_allocation_date_expr(db, False)
+        q = db.query(alloc_date_col).filter(
+            AmazonLiveAllocation.status == AllocationStatus.SHIPPED,
+            AmazonLiveAllocation.closed.is_(True),
+            AmazonLiveAllocation.invoice_number.isnot(None),
+            ~AmazonLiveAllocation.invoice_number.ilike("AMZ-%"),
+            AmazonLiveAllocation.net_amount > 0,
+        )
+        if company_id:
+            q = q.filter(AmazonLiveAllocation.company_id == company_id)
+        months = set()
+        for (dt_val,) in q.all():
+            if dt_val:
+                months.add((dt_val.year, dt_val.month))
+        return months
+
+    @staticmethod
+    def _get_mtr_covered_order_skus(
+        db: Session, company_id: Optional[int], order_ids: List[str]
+    ) -> set:
+        """
+        Return {(order_id, SKU)} pairs that already have an MTR-invoiced, replacement (_REPL),
+        or cancellation (_CANCEL) allocation in DB so un-invoiced SP-API stubs are never double-billed.
+        """
+        clean_oids = list({o.strip() for o in order_ids if o and o.strip()})
+        if not clean_oids:
+            return set()
+        q = db.query(AmazonLiveAllocation.order_id, AmazonLiveAllocation.sku).filter(
+            AmazonLiveAllocation.order_id.in_(clean_oids),
+            or_(
+                and_(
+                    AmazonLiveAllocation.invoice_number.isnot(None),
+                    AmazonLiveAllocation.invoice_number != "",
+                    ~AmazonLiveAllocation.invoice_number.ilike("AMZ-%"),
+                ),
+                AmazonLiveAllocation.amazon_line_item_id.ilike("%_REPL%"),
+                AmazonLiveAllocation.amazon_line_item_id.ilike("%_CANCEL%"),
+            ),
+        )
+        if company_id:
+            q = q.filter(AmazonLiveAllocation.company_id == company_id)
+        return {((oid or "").strip(), (sku or "").strip().upper()) for oid, sku in q.all()}
+
+    @staticmethod
     def _parse_warehouse_filter(
         db: Session,
         company_id: Optional[int],
@@ -1023,7 +1072,14 @@ class SeriesReportService:
                 or_(
                     AmazonLiveAllocation.net_amount.is_(None),
                     AmazonLiveAllocation.net_amount > 0
-                )
+                ),
+                or_(
+                    ~AmazonLiveAllocation.order_id.ilike("S02-%"),
+                    and_(
+                        AmazonLiveAllocation.invoice_number.isnot(None),
+                        AmazonLiveAllocation.invoice_number != "",
+                    ),
+                ),
             )
             if company_id:
                 alloc_query = alloc_query.filter(AmazonLiveAllocation.company_id == company_id)
@@ -1072,20 +1128,28 @@ class SeriesReportService:
             ).all()
 
             # Deduplicate allocations by (order_id, sku, invoice_number) to ensure strictly 1 outward sales row per SKU per invoice,
-            # preferring official MTR-invoiced rows over pending-MTR order rows for the same (order_id, sku).
+            # preferring official MTR-invoiced rows and excluding un-invoiced stubs covered by MTR or belonging to MTR-reconciled months.
+            mtr_reconciled_months = SeriesReportService._get_mtr_reconciled_months(db, company_id)
+            mtr_covered_order_skus = SeriesReportService._get_mtr_covered_order_skus(
+                db, company_id, [a.order_id for a in amazon_allocations if not (a.invoice_number or "").strip()]
+            )
             invoiced_order_skus = {
                 ((a.order_id or "").strip(), (a.sku or "").strip().upper())
                 for a in amazon_allocations
                 if (a.invoice_number or "").strip()
-            }
+            } | mtr_covered_order_skus
             unique_allocs = []
             seen_alloc_keys = {}
             for a in amazon_allocations:
                 oid_k = (a.order_id or "").strip()
                 sku_k = (a.sku or "").strip().upper()
                 inv_k = (a.invoice_number or "").strip().upper()
-                if not inv_k and (oid_k, sku_k) in invoiced_order_skus:
-                    continue
+                if not inv_k:
+                    if (oid_k, sku_k) in invoiced_order_skus:
+                        continue
+                    eff_dt = a.shipment_date or a.invoice_date or a.order_date
+                    if eff_dt and (eff_dt.year, eff_dt.month) in mtr_reconciled_months:
+                        continue
                 key = (oid_k, sku_k, inv_k)
                 if key not in seen_alloc_keys:
                     seen_alloc_keys[key] = a
@@ -3944,6 +4008,7 @@ class SeriesReportService:
                 ar_by_order_sku.setdefault(key, []).append(ar)
 
             # Query returned allocations (MTR Refund rows + Dec Pending-MTR returns)
+            mtr_reconciled_months = SeriesReportService._get_mtr_reconciled_months(db, company_id)
             amz_q = db.query(AmazonLiveAllocation).filter(
                 AmazonLiveAllocation.status == AllocationStatus.RETURNED
             )
@@ -3972,7 +4037,7 @@ class SeriesReportService:
 
                 if hist_info:
                     canonical_dt = hist_info[1]
-                elif primary_dt and primary_dt < datetime(2026, 10, 1) and insp_dt:
+                elif primary_dt and primary_dt < datetime(2026, 10, 1) and insp_dt and insp_dt < datetime(2026, 11, 1):
                     canonical_dt = insp_dt
                 else:
                     canonical_dt = primary_dt
@@ -4066,10 +4131,14 @@ class SeriesReportService:
                 primary_ar_dt = ar.received_at or ar.requested_at or ar.inspected_at
                 if hist_info:
                     chosen_dt = hist_info[1]
-                elif primary_ar_dt and primary_ar_dt < datetime(2026, 10, 1) and ar.inspected_at:
+                elif primary_ar_dt and primary_ar_dt < datetime(2026, 10, 1) and ar.inspected_at and ar.inspected_at < datetime(2026, 11, 1):
                     chosen_dt = ar.inspected_at
                 else:
                     chosen_dt = primary_ar_dt
+
+                # Once an official MTR is ingested for a Nov 2026+ month, only MTR Refund rows appear in GGSR
+                if chosen_dt and chosen_dt >= datetime(2026, 11, 1) and (chosen_dt.year, chosen_dt.month) in mtr_reconciled_months:
+                    continue
 
                 if not _is_ggsr_eligible(
                     orig_inv,
@@ -4411,12 +4480,19 @@ class SeriesReportService:
         is_in_series = (wh_clean in ("IN", "VSHB"))
         alloc_date_col = get_allocation_date_expr(db, is_in_series)
 
-        # Exclude zero-qty synthetic stubs while capturing Shipments, Refunds, and valid Cancellations
+        # Exclude zero-qty synthetic stubs and un-invoiced S02-* replacements while capturing Shipments, Refunds, Cancels, FreeReplacements
         alloc_query = db.query(AmazonLiveAllocation).filter(
             or_(
                 AmazonLiveAllocation.allocated_qty > 0,
                 AmazonLiveAllocation.reconciled_qty > 0,
-            )
+            ),
+            or_(
+                ~AmazonLiveAllocation.order_id.ilike("S02-%"),
+                and_(
+                    AmazonLiveAllocation.invoice_number.isnot(None),
+                    AmazonLiveAllocation.invoice_number != "",
+                ),
+            ),
         )
         if company_id:
             alloc_query = alloc_query.filter(AmazonLiveAllocation.company_id == company_id)
@@ -4469,18 +4545,42 @@ class SeriesReportService:
             AmazonLiveAllocation.id.asc()
         ).all()
 
-        # Deduplicate duplicate cancellation/shipment rows per (order_id, sku, trans_type)
+        # Deduplicate while preserving split-FC shipments, multi-unit refunds, and multiple invoice cancels.
+        # Drop un-invoiced SP-API stubs in MTR-reconciled months or when an MTR row already covers (order_id, sku).
+        mtr_reconciled_months = SeriesReportService._get_mtr_reconciled_months(db, company_id)
+        mtr_covered_os = SeriesReportService._get_mtr_covered_order_skus(
+            db, company_id, [a.order_id for a in allocations if not (a.invoice_number or "").strip()]
+        )
         dedup_allocs = []
-        seen_mtr_keys: Dict[Tuple[str, str, str], int] = {}
+        seen_mtr_keys: Dict[Tuple[str, ...], int] = {}
         for a in allocations:
+            oid_k = (a.order_id or "").strip()
+            sku_k = (a.sku or "").strip().upper()
+            inv_k = (a.invoice_number or "").strip().upper()
+            line_k = (a.amazon_line_item_id or "").strip().upper()
             a_st = (a.status.value if hasattr(a.status, "value") else str(a.status or "")).upper()
-            if a_st == "CANCELLED" or "_CANCEL" in (a.amazon_line_item_id or "").upper():
+
+            if "_REPL" in line_k:
+                tt = "FreeReplacement"
+            elif a_st == "CANCELLED" or "_CANCEL" in line_k:
                 tt = "Cancel"
-            elif a_st in ("RETURNED", "REFUNDED") or "-C-" in (a.invoice_number or "") or (a.invoice_number or "").startswith("CN-") or "_REF" in (a.amazon_line_item_id or "").upper():
+            elif a_st in ("RETURNED", "REFUNDED") or "-C-" in inv_k or inv_k.startswith("CN-") or "_REF" in line_k:
                 tt = "Refund"
             else:
                 tt = "Shipment"
-            key = ((a.order_id or "").strip(), (a.sku or "").strip().upper(), tt)
+
+            if tt == "Shipment" and not inv_k:
+                if (oid_k, sku_k) in mtr_covered_os:
+                    continue
+                eff_dt = a.shipment_date or a.invoice_date or a.order_date
+                if eff_dt and (eff_dt.year, eff_dt.month) in mtr_reconciled_months:
+                    continue
+
+            if tt == "Refund":
+                key = (oid_k, sku_k, tt, inv_k, line_k)
+            else:
+                key = (oid_k, sku_k, tt, inv_k)
+
             if key not in seen_mtr_keys:
                 seen_mtr_keys[key] = len(dedup_allocs)
                 dedup_allocs.append(a)
@@ -4542,12 +4642,22 @@ class SeriesReportService:
 
             # Determine transaction type
             alloc_status_str = (alloc.status.value if hasattr(alloc.status, "value") else str(alloc.status or "")).upper()
-            is_returned = (alloc_status_str in ("RETURNED", "REFUNDED") or "-C-" in (alloc.invoice_number or "") or (alloc.invoice_number or "").startswith("CN-"))
-            is_cancelled = (alloc_status_str == "CANCELLED")
+            line_id_upper = (alloc.amazon_line_item_id or "").upper()
+            is_repl = "_REPL" in line_id_upper
+            is_cancelled = (not is_repl) and (alloc_status_str == "CANCELLED" or "_CANCEL" in line_id_upper)
+            is_returned = (not is_repl) and (not is_cancelled) and (
+                alloc_status_str in ("RETURNED", "REFUNDED")
+                or "-C-" in (alloc.invoice_number or "")
+                or (alloc.invoice_number or "").startswith("CN-")
+                or "_REF" in line_id_upper
+            )
 
-            if is_cancelled:
+            if is_repl:
+                trans_type = "FreeReplacement"
+                invoice_num = alloc.invoice_number
+            elif is_cancelled:
                 trans_type = "Cancel"
-                invoice_num = None
+                invoice_num = alloc.invoice_number
             elif is_returned:
                 trans_type = "Refund"
                 invoice_num = alloc.invoice_number
@@ -4598,7 +4708,7 @@ class SeriesReportService:
             tax_rate = fallback_rate
 
             # Amounts calculation
-            if is_cancelled:
+            if is_cancelled or is_repl:
                 invoice_amt = 0.0
                 tax_exclusive_gross = 0.0
                 total_tax_amt = 0.0
